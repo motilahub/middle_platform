@@ -1,6 +1,6 @@
 import express from 'express'
 import { createDoubanProvider } from './doubanProvider.js'
-import { createBaofengProvider, createFeifanProvider, createXinlangProvider, createYzy1080Provider, createZy360Provider } from './macCmsProvider.js'
+import { createBaofengProvider, createFeifanProvider, createRuyiProvider, createXinlangProvider, createYzy1080Provider, createZy360Provider } from './macCmsProvider.js'
 import { createNiuniuProvider } from './niuniuProvider.js'
 import { createPlayableSearch } from './playableSearch.js'
 import { createPosterProxy } from './posterProxy.js'
@@ -88,6 +88,7 @@ export function createModule({ pool, asyncRoute, requireAuth, requirePermission,
     ...(providerEnabled(options.niuniuProvider?.enabled, 'NIUNIU_PLAYABLE_ENABLED') ? [createNiuniuProvider(options.niuniuProvider)] : []),
     ...(providerEnabled(options.feifanProvider?.enabled, 'FEIFAN_PLAYABLE_ENABLED') ? [createFeifanProvider(options.feifanProvider)] : []),
     ...(providerEnabled(options.zy360Provider?.enabled, 'ZY360_PLAYABLE_ENABLED') ? [createZy360Provider(options.zy360Provider)] : []),
+    ...(providerEnabled(options.ruyiProvider?.enabled, 'RUYI_PLAYABLE_ENABLED') ? [createRuyiProvider(options.ruyiProvider)] : []),
     ...(options.playableProviders || []),
   ]
   const playableSearch = createPlayableSearch(playableProviders)

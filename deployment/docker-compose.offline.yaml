@@ -57,6 +57,9 @@ services:
       ZY360_PLAYABLE_ENABLED: ${ZY360_PLAYABLE_ENABLED:-true}
       ZY360_API_URL: ${ZY360_API_URL:-https://360zyzz.com/api.php/provide/vod/}
       ZY360_TIMEOUT_MS: ${ZY360_TIMEOUT_MS:-12000}
+      RUYI_PLAYABLE_ENABLED: ${RUYI_PLAYABLE_ENABLED:-true}
+      RUYI_API_URL: ${RUYI_API_URL:-https://ryzyw.com/api.php/provide/vod/from/rym3u8}
+      RUYI_TIMEOUT_MS: ${RUYI_TIMEOUT_MS:-12000}
     volumes:
       - upload_data:/app/uploads
     depends_on:

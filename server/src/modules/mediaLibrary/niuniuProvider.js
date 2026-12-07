@@ -1,3 +1,5 @@
+import { normalizedTitle, searchPlaybackTitle } from './playbackTitles.js'
+
 const DEFAULT_SITE_URL = 'https://niuniuzy4.com'
 const DEFAULT_API_URL = 'https://api.niuniuzy.me/api.php/provide/vod/from/nnm3u8/at/json'
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -13,13 +15,6 @@ function normalizeUrl(value, fallback, label, endpoint = false) {
   url.hash = ''
   url.search = ''
   return url.toString()
-}
-
-function normalizedTitle(value) {
-  return String(value || '')
-    .normalize('NFKC')
-    .toLocaleLowerCase('zh-CN')
-    .replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
 function positiveInteger(value) {
@@ -86,7 +81,7 @@ export function createNiuniuProvider(options = {}) {
   const timeoutMs = Math.min(30000, Math.max(1000, Number(options.timeoutMs || process.env.NIUNIU_TIMEOUT_MS) || 12000))
   const request = options.fetch || fetch
 
-  async function fetchJson(url, label, referer) {
+  async function fetchJson(url, label, referer, deadline) {
     let response
     try {
       response = await request(url, {
@@ -95,7 +90,7 @@ export function createNiuniuProvider(options = {}) {
           referer,
           'user-agent': 'Mozilla/5.0 (compatible; MotilaMediaLibrary/1.0)',
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.any([deadline, AbortSignal.timeout(timeoutMs)]),
       })
     } catch (error) {
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw providerError(`${label}请求超时`, 504)
@@ -109,27 +104,31 @@ export function createNiuniuProvider(options = {}) {
     try { return JSON.parse(new TextDecoder().decode(body)) } catch { throw providerError(`${label}未返回有效数据`) }
   }
 
-  async function search(input) {
-    const title = String(input.title || '').trim().slice(0, 100)
-    if (!title) return []
-    const suggestUrl = new URL('/index.php/ajax/suggest', siteUrl)
-    suggestUrl.searchParams.set('mid', '1')
-    suggestUrl.searchParams.set('wd', title)
-    suggestUrl.searchParams.set('limit', '100')
-    const suggestions = await fetchJson(suggestUrl, '牛牛资源搜索', `${siteUrl}/`)
-    const targetTitle = normalizedTitle(title)
-    const ids = (Array.isArray(suggestions?.list) ? suggestions.list : [])
-      .filter((item) => normalizedTitle(item?.name) === targetTitle)
-      .map((item) => positiveInteger(item?.id))
-      .filter(Boolean)
-      .slice(0, 10)
-    if (!ids.length) return []
+  function search(input) {
+    const deadline = AbortSignal.timeout(2 * timeoutMs)
+    const targetTitle = normalizedTitle(input.title)
+    const checkedIds = new Set()
 
-    const detailUrl = new URL(apiUrl)
-    detailUrl.searchParams.set('ac', 'detail')
-    detailUrl.searchParams.set('ids', ids.join(','))
-    const details = await fetchJson(detailUrl, '牛牛资源详情', `${siteUrl}/`)
-    return normalizeNiuniuResults(details?.list, input)
+    return searchPlaybackTitle(input.title, async (keyword) => {
+      const suggestUrl = new URL('/index.php/ajax/suggest', siteUrl)
+      suggestUrl.searchParams.set('mid', '1')
+      suggestUrl.searchParams.set('wd', keyword)
+      suggestUrl.searchParams.set('limit', '100')
+      const suggestions = await fetchJson(suggestUrl, '牛牛资源搜索', `${siteUrl}/`, deadline)
+      const matchingIds = (Array.isArray(suggestions?.list) ? suggestions.list : [])
+        .filter((item) => normalizedTitle(item?.name) === targetTitle)
+        .map((item) => positiveInteger(item?.id))
+        .filter((id) => id && !checkedIds.has(id))
+      const ids = [...new Set(matchingIds)].slice(0, 10)
+      if (!ids.length) return []
+      for (const id of ids) checkedIds.add(id)
+
+      const detailUrl = new URL(apiUrl)
+      detailUrl.searchParams.set('ac', 'detail')
+      detailUrl.searchParams.set('ids', ids.join(','))
+      const details = await fetchJson(detailUrl, '牛牛资源详情', `${siteUrl}/`, deadline)
+      return normalizeNiuniuResults(details?.list, input)
+    })
   }
 
   return { id: 'niuniu', name: '牛牛资源', search }
