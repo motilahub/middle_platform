@@ -1,3 +1,5 @@
+import { normalizedTitle, searchPlaybackTitle } from './playbackTitles.js'
+
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 const PROVIDER_DEFAULTS = {
@@ -41,6 +43,14 @@ const PROVIDER_DEFAULTS = {
     timeoutEnv: 'ZY360_TIMEOUT_MS',
     playbackFlags: ['360zy'],
   },
+  ruyi: {
+    id: 'ruyi',
+    name: '如意资源',
+    apiUrl: 'https://ryzyw.com/api.php/provide/vod/from/rym3u8',
+    apiEnv: 'RUYI_API_URL',
+    timeoutEnv: 'RUYI_TIMEOUT_MS',
+    playbackFlags: ['rym3u8'],
+  },
 }
 
 function providerError(message, status = 502) {
@@ -53,13 +63,6 @@ function normalizeEndpoint(value, fallback, label) {
   url.hash = ''
   url.search = ''
   return url.toString()
-}
-
-function normalizedTitle(value) {
-  return String(value || '')
-    .normalize('NFKC')
-    .toLocaleLowerCase('zh-CN')
-    .replace(/[\s\p{P}\p{S}]+/gu, '')
 }
 
 function positiveInteger(value) {
@@ -139,7 +142,7 @@ export function createMacCmsProvider(config, options = {}) {
   const request = options.fetch || fetch
   const referer = new URL(apiUrl).origin + '/'
 
-  async function fetchJson(url) {
+  async function fetchJson(url, signal) {
     let response
     try {
       response = await request(url, {
@@ -148,7 +151,7 @@ export function createMacCmsProvider(config, options = {}) {
           referer,
           'user-agent': 'Mozilla/5.0 (compatible; MotilaMediaLibrary/1.0)',
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       })
     } catch (error) {
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw providerError(`${config.name}搜索请求超时`, 504)
@@ -162,14 +165,15 @@ export function createMacCmsProvider(config, options = {}) {
     try { return JSON.parse(new TextDecoder().decode(body)) } catch { throw providerError(`${config.name}搜索未返回有效数据`) }
   }
 
-  async function search(input) {
-    const title = String(input.title || '').trim().slice(0, 100)
-    if (!title) return []
-    const detailUrl = new URL(apiUrl)
-    detailUrl.searchParams.set('ac', 'detail')
-    detailUrl.searchParams.set('wd', title)
-    const details = await fetchJson(detailUrl)
-    return normalizeMacCmsResults(details?.list, input, config.playbackFlags)
+  function search(input) {
+    const signal = AbortSignal.timeout(timeoutMs)
+    return searchPlaybackTitle(input.title, async (keyword) => {
+      const detailUrl = new URL(apiUrl)
+      detailUrl.searchParams.set('ac', 'detail')
+      detailUrl.searchParams.set('wd', keyword)
+      const details = await fetchJson(detailUrl, signal)
+      return normalizeMacCmsResults(details?.list, input, config.playbackFlags)
+    })
   }
 
   return { id: config.id, name: config.name, search }
@@ -193,4 +197,8 @@ export function createFeifanProvider(options = {}) {
 
 export function createZy360Provider(options = {}) {
   return createMacCmsProvider(PROVIDER_DEFAULTS.zy360, options)
+}
+
+export function createRuyiProvider(options = {}) {
+  return createMacCmsProvider(PROVIDER_DEFAULTS.ruyi, options)
 }

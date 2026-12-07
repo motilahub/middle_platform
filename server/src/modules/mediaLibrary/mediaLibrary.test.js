@@ -3,9 +3,9 @@ import test from 'node:test'
 import express from 'express'
 import { requireAuth } from '../../middleware/auth.js'
 import { asyncRoute } from '../../middleware/http.js'
-import { createMediaLibraryRouter } from './index.js'
+import { createMediaLibraryRouter, createModule } from './index.js'
 import { createDoubanProvider, episodeCountFrom, episodeProgressFrom, normalizeDoubanDetail, normalizeDoubanItems, normalizeDoubanSearch, normalizeDoubanWebSearch, parseDoubanSearchPage } from './doubanProvider.js'
-import { createBaofengProvider, createFeifanProvider, createXinlangProvider, createYzy1080Provider, createZy360Provider, normalizeMacCmsResults } from './macCmsProvider.js'
+import { createBaofengProvider, createFeifanProvider, createRuyiProvider, createXinlangProvider, createYzy1080Provider, createZy360Provider, normalizeMacCmsResults } from './macCmsProvider.js'
 import { createNiuniuProvider, normalizeNiuniuResults } from './niuniuProvider.js'
 import { createPlayableSearch } from './playableSearch.js'
 import { createPosterProxy } from './posterProxy.js'
@@ -569,6 +569,38 @@ test('牛牛播放源将上游异常转换为明确错误', async () => {
   await assert.rejects(() => provider.search({ title: '测试剧', episode: 1 }), /牛牛资源搜索返回 503/)
 })
 
+test('牛牛按片名变体重试，已查过的资源 ID 不重复请求', async () => {
+  const requests = []
+  const provider = createNiuniuProvider({ fetch: async (url) => {
+    const keyword = url.searchParams.get('wd')
+    const ids = url.searchParams.get('ids')
+    requests.push(keyword || ids)
+    if (keyword === '克拉克森的农场 第五季') return Response.json({ list: [] })
+    if (keyword === '克拉克森的农场第五季') {
+      return Response.json({ list: [{ id: 10, name: keyword }] })
+    }
+    if (keyword === '克拉克森的农场') {
+      return Response.json({ list: [
+        { id: 4, name: '克拉克森的农场第四季' },
+        { id: 10, name: '克拉克森的农场第五季' },
+        { id: 11, name: '克拉克森的农场 第五季' },
+        { id: 11, name: '克拉克森的农场第五季' },
+      ] })
+    }
+    assert.ok(ids === '10' || ids === '11')
+    return Response.json({ list: [{
+      vod_name: '克拉克森的农场第五季',
+      vod_year: '2026',
+      vod_play_from: 'nnm3u8',
+      vod_play_url: ids === '10' ? '第01集$https://media.example/01.m3u8' : '第02集$https://media.example/02.m3u8',
+    }] })
+  } })
+
+  const results = await provider.search({ title: '克拉克森的农场 第五季', year: 2026, episode: 2 })
+  assert.deepEqual(results.map((result) => result.url), ['https://media.example/02.m3u8'])
+  assert.deepEqual(requests, ['克拉克森的农场 第五季', '克拉克森的农场第五季', '10', '克拉克森的农场', '11'])
+})
+
 test('MacCMS 播放源只返回完全匹配年份和指定线路的直连 HLS', () => {
   const records = [{
     vod_name: '测试 电影',
@@ -626,6 +658,7 @@ test('标准 MacCMS Provider 使用各自接口与播放标识', async () => {
     [createXinlangProvider, 'xinlang', '新浪资源', 'xlm3u8'],
     [createFeifanProvider, 'feifan', '非凡资源', 'ffm3u8'],
     [createZy360Provider, 'zy360', '360资源', '360zy'],
+    [createRuyiProvider, 'ruyi', '如意资源', 'rym3u8'],
   ]
   for (const [factory, id, name, flag] of cases) {
     let requestedUrl
@@ -650,14 +683,72 @@ test('标准 MacCMS Provider 使用各自接口与播放标识', async () => {
   }
 })
 
-test('非凡与360资源只保留同年份的直连 HTTPS HLS，不接受解析页或 HTTP', async () => {
-  for (const [factory, flag] of [[createFeifanProvider, 'ffm3u8'], [createZy360Provider, '360zy']]) {
+test('MacCMS 兼容同一季的两种空格写法，原名命中时只请求一次', async () => {
+  const variants = ['克拉克森的农场第五季', '克拉克森的农场 第五季']
+  for (const storedTitle of variants) {
+    const requests = []
+    const provider = createBaofengProvider({ fetch: async (url) => {
+      const keyword = url.searchParams.get('wd')
+      requests.push(keyword)
+      return Response.json({ list: keyword === storedTitle ? [{
+        vod_name: storedTitle,
+        vod_year: '2026',
+        vod_play_from: 'bfzym3u8',
+        vod_play_url: '第01集$https://media.example/01.m3u8',
+      }] : null })
+    } })
+
+    assert.equal((await provider.search({ title: storedTitle, year: 2026, episode: 1 })).length, 1)
+    assert.deepEqual(requests, [storedTitle])
+    requests.length = 0
+
+    const otherTitle = variants.find((title) => title !== storedTitle)
+    assert.equal((await provider.search({ title: otherTitle, year: 2026, episode: 1 })).length, 1)
+    assert.deepEqual(requests, [otherTitle, storedTitle])
+  }
+})
+
+test('MacCMS 回退到剧名后仍校验季、年份和集数，所有尝试共用超时', async () => {
+  const requests = []
+  const signals = new Set()
+  const series = '克拉克森的农场'
+  const title = `${series}第五季`
+  const record = (name, year, episode, file) => ({
+    vod_name: name,
+    vod_year: year,
+    vod_play_from: 'bfzym3u8',
+    vod_play_url: `第${episode}集$https://media.example/${file}.m3u8`,
+  })
+  const provider = createBaofengProvider({ fetch: async (url, { signal }) => {
+    const keyword = url.searchParams.get('wd')
+    requests.push(keyword)
+    signals.add(signal)
+    return Response.json({ list: keyword === series ? [
+      record(`${series}第四季`, '2026', '02', 'wrong-season'),
+      record(title, '2025', '02', 'wrong-year'),
+      record(title, '2026', '01', 'wrong-episode'),
+      record(`${series} 第五季`, '2026', '02', 'correct'),
+    ] : [] })
+  } })
+
+  const results = await provider.search({ title, year: 2026, episode: 2 })
+  assert.deepEqual(requests, [title, `${series} 第五季`, series])
+  assert.deepEqual(results.map((result) => result.url), ['https://media.example/correct.m3u8'])
+  assert.equal(signals.size, 1)
+})
+
+test('非凡、360及如意资源只保留同年份且标识匹配的直连 HTTPS HLS', async () => {
+  for (const [factory, flag, otherFlag] of [
+    [createFeifanProvider, 'ffm3u8', 'feifan'],
+    [createZy360Provider, '360zy', 'parser'],
+    [createRuyiProvider, 'rym3u8', 'ruyi'],
+  ]) {
     const provider = factory({
       fetch: async () => Response.json({ list: [{
         vod_name: '测试电影',
         vod_year: '2025',
-        vod_play_from: `parser$$$${flag}`,
-        vod_play_url: '播放$https://example.com/parse?url=123$$$正片$https://media.example/movie.m3u8#备份$http://media.example/movie.m3u8#解析$https://example.com/parse?url=123',
+        vod_play_from: `${otherFlag}$$$${flag}`,
+        vod_play_url: '其他线路$https://media.example/other.m3u8$$$正片$https://media.example/movie.m3u8#备份$http://media.example/movie.m3u8#解析$https://example.com/parse?url=123',
       }] }),
     })
     assert.deepEqual(await provider.search({ title: '测试电影', year: 2024 }), [])
@@ -667,9 +758,54 @@ test('非凡与360资源只保留同年份的直连 HTTPS HLS，不接受解析�
   }
 })
 
+test('影视库按开关注册如意线路并使用季名回退搜索对应剧集', async () => {
+  const title = '克拉克森的农场第五季'
+  const displayTitle = '克拉克森的农场 第五季'
+  const requests = []
+  const pass = () => (_req, _res, next) => next()
+  const context = {
+    pool: { query: async () => ({ rowCount: 1, rows: [{ id: 10, media_type: 'tv', title: displayTitle, year: 2026 }] }) },
+    asyncRoute, requireAuth, requirePermission: pass, requireAnyPermission: pass,
+  }
+  const options = {
+    baofengProvider: { enabled: false }, yzy1080Provider: { enabled: false }, xinlangProvider: { enabled: false },
+    niuniuProvider: { enabled: false }, feifanProvider: { enabled: false }, zy360Provider: { enabled: false },
+    ruyiProvider: {
+      enabled: true,
+      apiUrl: 'https://ruyi.example/api.php/provide/vod/from/rym3u8',
+      fetch: async (url) => {
+        const keyword = url.searchParams.get('wd')
+        requests.push(keyword)
+        return Response.json({ list: keyword === title ? [{
+          vod_name: title,
+          vod_year: '2026',
+          vod_play_from: 'rym3u8',
+          vod_play_url: '第01集$https://media.example/01.m3u8#第02集$https://media.example/02.m3u8',
+        }] : [] })
+      },
+    },
+  }
+
+  const { service } = createModule(context, options)
+  const result = await service.searchPlayable({ mediaId: 10, episode: 1 })
+  assert.deepEqual(result.providers, [{ id: 'ruyi', name: '如意资源', status: 'success', count: 1 }])
+  assert.deepEqual(result.results.map(({ url }) => url), ['https://media.example/01.m3u8'])
+
+  const disabled = createModule(context, { ...options, ruyiProvider: { ...options.ruyiProvider, enabled: false } })
+  const disabledResult = await disabled.service.searchPlayable({ mediaId: 10, episode: 1 })
+  assert.deepEqual(disabledResult.providers, [])
+  assert.deepEqual(disabledResult.results, [])
+  assert.deepEqual(requests, [displayTitle, title])
+})
+
 test('MacCMS 播放源将上游异常转换为来源明确的错误', async () => {
-  const provider = createBaofengProvider({ fetch: async () => new Response('error', { status: 503 }) })
-  await assert.rejects(() => provider.search({ title: '测试剧' }), /暴风资源搜索返回 503/)
+  let requests = 0
+  const provider = createBaofengProvider({ fetch: async () => {
+    requests += 1
+    return new Response('error', { status: 503 })
+  } })
+  await assert.rejects(() => provider.search({ title: '测试剧 第五季' }), /暴风资源搜索返回 503/)
+  assert.equal(requests, 1)
 })
 
 test('海报代理仅请求豆瓣图片域名并附带来源页', async () => {
